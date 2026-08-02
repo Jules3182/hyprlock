@@ -12,10 +12,16 @@
 #include <hyprgraphics/resource/resources/TextResource.hpp>
 #include <hyprutils/math/Vector2D.hpp>
 #include <hyprutils/string/String.hpp>
+#include <hyprutils/string/VarList.hpp>
 #include <algorithm>
 #include <hyprlang.hpp>
 
 using namespace Hyprutils::String;
+
+static const std::string DEFAULTDOTSCHARSET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+// how often the randomized dots are re-rolled (in ms)
+static constexpr int DOTRANDOMIZEINTERVALMS = 100;
 
 CPasswordInputField::~CPasswordInputField() {
     reset();
@@ -44,6 +50,7 @@ void CPasswordInputField::configure(const std::unordered_map<std::string, std::a
         dots.center              = std::any_cast<Hyprlang::INT>(props.at("dots_center"));
         dots.rounding            = std::any_cast<Hyprlang::INT>(props.at("dots_rounding"));
         dots.textFormat          = std::any_cast<Hyprlang::STRING>(props.at("dots_text_format"));
+        dots.randomize           = std::any_cast<Hyprlang::INT>(props.at("randomize_dots"));
         fadeOnEmpty              = std::any_cast<Hyprlang::INT>(props.at("fade_on_empty"));
         fadeTimeoutMs            = std::any_cast<Hyprlang::INT>(props.at("fade_timeout"));
         hiddenInputState.enabled = std::any_cast<Hyprlang::INT>(props.at("hide_input"));
@@ -88,7 +95,30 @@ void CPasswordInputField::configure(const std::unordered_map<std::string, std::a
 
     pos = posFromHVAlign(viewport, size->goal(), configPos, halign, valign);
 
-    if (!dots.textFormat.empty()) {
+    if (dots.randomize) {
+        // The text format is treated as a comma separated list of characters that a dot can be. When empty, fall back to the alphanumerical set.
+        for (const auto& CH : CVarList(dots.textFormat, 0, ',', true)) {
+            if (std::ranges::find(dots.textChars, CH) == dots.textChars.end())
+                dots.textChars.emplace_back(CH);
+        }
+
+        if (dots.textChars.empty()) {
+            for (const auto& CH : DEFAULTDOTSCHARSET)
+                dots.textChars.emplace_back(std::string(1, CH));
+        }
+
+        // request a texture for each character in the set
+        for (const auto& CH : dots.textChars) {
+            Hyprgraphics::CTextResource::STextResourceData request;
+            request.text     = CH;
+            request.font     = fontFamily;
+            request.color    = colorConfig.font.asRGB();
+            request.fontSize = (int)(std::nearbyint(configSize.y * dots.size * 0.5f) * 2.f);
+            dots.textResourceIDs.emplace_back(g_asyncResourceManager->requestText(request, nullptr));
+        }
+
+        dots.textCharAssets.resize(dots.textChars.size());
+    } else if (!dots.textFormat.empty()) {
         Hyprgraphics::CTextResource::STextResourceData request;
         request.text        = dots.textFormat;
         request.font        = fontFamily;
@@ -107,6 +137,11 @@ void CPasswordInputField::reset() {
         fade.fadeOutTimer.reset();
     }
 
+    if (dots.randomizeTimer) {
+        dots.randomizeTimer->cancel();
+        dots.randomizeTimer.reset();
+    }
+
     if (g_pHyprlock->isTerminating())
         return;
 
@@ -116,11 +151,32 @@ void CPasswordInputField::reset() {
     placeholder.asset      = nullptr;
     placeholder.resourceID = 0;
     placeholder.currentText.clear();
+
+    for (const auto& ID : dots.textResourceIDs)
+        g_asyncResourceManager->unloadById(ID);
+
+    dots.textResourceIDs.clear();
+    dots.textCharAssets.clear();
+    dots.textChars.clear();
 }
 
 static void fadeOutCallback(AWP<CPasswordInputField> ref) {
     if (const auto PP = ref.lock(); PP)
         PP->onFadeOutTimer();
+}
+
+static void dotsRandomizeTimerCallback(AWP<CPasswordInputField> ref) {
+    if (const auto PP = ref.lock(); PP)
+        PP->onDotsRandomizeTimer();
+}
+
+void CPasswordInputField::onDotsRandomizeTimer() {
+    dots.randomizeTimer.reset();
+
+    if (passwordLength == 0 || checkWaiting || hiddenInputState.enabled)
+        return;
+
+    g_pHyprlock->renderOutput(outputStringPort);
 }
 
 void CPasswordInputField::onFadeOutTimer() {
@@ -193,6 +249,18 @@ bool CPasswordInputField::draw(const SRenderData& data) {
     updateWidth();
     updateHiddenInputState();
 
+    // keep the dots randomizing while the password is being typed
+    if (dots.randomize && !hiddenInputState.enabled) {
+        if (passwordLength > 0 && !checkWaiting) {
+            if (!dots.randomizeTimer)
+                dots.randomizeTimer =
+                    g_pHyprlock->addTimer(std::chrono::milliseconds(DOTRANDOMIZEINTERVALMS), [REF = m_self](auto, auto) { dotsRandomizeTimerCallback(REF); }, nullptr);
+        } else if (dots.randomizeTimer) {
+            dots.randomizeTimer->cancel();
+            dots.randomizeTimer.reset();
+        }
+    }
+
     CBox        inputFieldBox = {pos, size->value()};
     CBox        outerBox      = {pos - Vector2D{outThick, outThick}, size->value() + Vector2D{outThick * 2, outThick * 2}};
 
@@ -237,9 +305,23 @@ bool CPasswordInputField::draw(const SRenderData& data) {
     if (!hiddenInputState.enabled) {
         const int RECTPASSSIZE = std::nearbyint(inputFieldBox.h * dots.size * 0.5f) * 2.f;
         Vector2D  passSize{RECTPASSSIZE, RECTPASSSIZE};
-        int       passSpacing = std::floor(passSize.x * dots.spacing);
+        int       passSpacing    = std::floor(passSize.x * dots.spacing);
+        bool      allCharsLoaded = true;
 
-        if (!dots.textFormat.empty()) {
+        if (dots.randomize) {
+            for (size_t i = 0; i < dots.textCharAssets.size(); ++i) {
+                if (!dots.textCharAssets[i])
+                    dots.textCharAssets[i] = g_asyncResourceManager->getAssetByID(dots.textResourceIDs[i]);
+            }
+
+            allCharsLoaded = !dots.textChars.empty() && std::ranges::none_of(dots.textCharAssets, [](const auto& A) { return !A; });
+            if (!allCharsLoaded)
+                forceReload = true;
+            else {
+                passSize    = dots.textCharAssets.front()->m_vSize;
+                passSpacing = std::floor(passSize.x * dots.spacing);
+            }
+        } else if (!dots.textFormat.empty()) {
             if (!dots.textAsset)
                 dots.textAsset = g_asyncResourceManager->getAssetByID(dots.textResourceID);
 
@@ -285,7 +367,15 @@ bool CPasswordInputField::draw(const SRenderData& data) {
 
             Vector2D dotPosition = inputFieldBox.pos() + Vector2D{xstart + (i * (passSize.x + passSpacing)), (inputFieldBox.h / 2.0) - (passSize.y / 2.0)};
             CBox     box{dotPosition, passSize};
-            if (!dots.textFormat.empty()) {
+            if (dots.randomize) {
+                if (!allCharsLoaded) {
+                    forceReload = true;
+                    fontCol.a   = DOTALPHA;
+                    break;
+                }
+
+                g_pRenderer->renderTexture(box, *dots.textCharAssets[rand() % dots.textChars.size()], fontCol.a, dots.rounding);
+            } else if (!dots.textFormat.empty()) {
                 if (!dots.textAsset) {
                     forceReload = true;
                     fontCol.a   = DOTALPHA;

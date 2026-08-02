@@ -42,6 +42,7 @@ class CPasswordInputField : public IWidget {
     void                     updateHiddenInputState();
     void                     updateInputState();
     void                     updateColors();
+    void                     onDotsRandomizeTimer();
 
     bool                     firstRender  = true;
     bool                     redrawShadow = false;
@@ -62,14 +63,19 @@ class CPasswordInputField : public IWidget {
     int                      outThick, rounding;
 
     struct {
-        PHLANIMVAR<float> currentAmount;
-        bool              center         = false;
-        float             size           = 0;
-        float             spacing        = 0;
-        int               rounding       = 0;
-        size_t            textResourceID = 0;
-        std::string       textFormat     = "";
-        ASP<CTexture>     textAsset      = nullptr;
+        PHLANIMVAR<float>          currentAmount;
+        bool                       center         = false;
+        float                      size           = 0;
+        float                      spacing        = 0;
+        int                        rounding       = 0;
+        size_t                     textResourceID = 0;
+        std::string                textFormat     = "";
+        ASP<CTexture>              textAsset      = nullptr;
+        bool                       randomize      = false;
+        std::vector<std::string>   textChars;
+        std::vector<size_t>        textResourceIDs;
+        std::vector<ASP<CTexture>> textCharAssets;
+        ASP<CTimer>                randomizeTimer = nullptr;
     } dots;
 
     struct {
